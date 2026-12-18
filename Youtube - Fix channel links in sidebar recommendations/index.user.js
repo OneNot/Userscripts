@@ -1,147 +1,283 @@
 // ==UserScript==
 // @name         Youtube - Fix channel links in sidebar recommendations
 // @namespace    1N07
-// @version      2.0.0-beta.1
+// @version      2.0
 // @description  Fixes the channel links for the "Up next" and recommended videos below it on youtube.
 // @author       1N07
 // @license      Unlicense
 // @icon         https://www.google.com/s2/favicons?domain=youtube.com
 // @match        https://www.youtube.com/*
+// @run-at       document-start
 // @grant        GM_registerMenuCommand
 // @grant        GM_unregisterMenuCommand
 // @grant        GM_getValue
 // @grant        GM_setValue
-// @grant        GM_addStyle
-// @noframe
+// @sandbox      raw
+// @noframes
 // ==/UserScript==
 
+(() => {
+  'use strict';
 
-/* TODO:
-Looks like the related videos data is fetched dynamically (See network tab: "next?prettyPrint=false")...
-    Should try to capture those and build a Map(videoId, channelUrl) from them.
-    Unsure if the initial page load gets it from a fetch too.
-        If it does, good. I can just use the one method of building the Map.
-        If not, I already have the method to get that from ytInitialData.
+  const DEBUG = false;
+  const MODE_KEY = 'ytcl-channel-link-mode';
+  let videosMode = GM_getValue(MODE_KEY, 'channel') === 'videos';
+  const log = (...args) => DEBUG && console.debug('[YT channel links]', ...args);
+  const channelByVideo = new Map();
+  const pendingOembed = new Map();
+  const failedOembed = new Set();
+  const MAX_CACHE = 2500;
+  const CARD_SELECTOR = '#secondary yt-lockup-view-model, #related yt-lockup-view-model, #secondary ytd-compact-video-renderer, #related ytd-compact-video-renderer';
+  const CHANNEL_TEXT_SELECTOR = [
+    '.ytContentMetadataViewModelMetadataRow > span',
+    '.yt-content-metadata-view-model__metadata-row > span',
+    '.ytLockupMetadataViewModelMetadata a',
+    'ytd-channel-name #text',
+    '#byline-container'
+  ].join(',');
+  let scanScheduled = false;
+  let observer;
 
-Should stop setting the hrefs on hover and just set it when adding the link.
-    The reason I did it on hover before is because the operation to get it from ytInitialData seemed a little much to run for every single video...
-    Now, should set it from the Map instead, which should be light work.
-    Of course, populating the map is still a big operation, but that only runs the once every time we intercept the fetch. 
-    Should still put in fallbacks:
-        on hover check if it has the href and if not, try to set it from the Map...
-            ...because Map population could lag behind the videos getting added.
-        on click check if it has the href and if not, alert error
+  function validChannelUrl(value) {
+    if (typeof value !== 'string') return null;
+    try {
+      const url = new URL(value, location.origin);
+      if (url.hostname !== 'www.youtube.com' && url.hostname !== 'youtube.com') return null;
+      if (!/^\/(?:@[^/?#]+|channel\/UC[\w-]+|c\/[^/?#]+|user\/[^/?#]+)\/?$/.test(url.pathname)) return null;
+      return url.pathname + url.search;
+    } catch { return null; }
+  }
 
-Should also stop running HandleAllUnhandledVideos on interval after HandleAllUnhandledVideos finds no unhandled videos...
-    ...then, whenever a new Map population is detected, start the interval again
-*/
+  function remember(videoId, url) {
+    const clean = validChannelUrl(url);
+    if (!/^[\w-]{11}$/.test(videoId || '') || !clean) return;
+    if (channelByVideo.size >= MAX_CACHE) channelByVideo.delete(channelByVideo.keys().next().value);
+    channelByVideo.set(videoId, clean);
+  }
 
+  // Prefer the explicit creator command used by newer lockup cards.
+  function channelFromLockup(lockup) {
+    const metadata = lockup?.metadata?.lockupMetadataViewModel;
+    const avatar = metadata?.image?.decoratedAvatarViewModel;
+    const explicit = avatar?.rendererContext?.commandContext?.onTap?.innertubeCommand
+      ?.commandMetadata?.webCommandMetadata?.url;
+    const direct = validChannelUrl(explicit);
+    if (direct) return direct;
 
-(function () {
-    'use strict';
+    // Newer variants can put the creator endpoint in a different subtree.
+    // Only inspect metadata, never the video thumbnail/title command.
+    const seen = new WeakSet();
+    function walk(node, depth = 0) {
+      if (!node || typeof node !== 'object' || depth > 16 || seen.has(node)) return null;
+      seen.add(node);
+      const cmd = node.commandMetadata?.webCommandMetadata?.url;
+      const url = validChannelUrl(cmd) || validChannelUrl(node.canonicalBaseUrl);
+      if (url) return url;
+      for (const [key, child] of Object.entries(node)) {
+        if (key === 'thumbnail' || key === 'thumbnails') continue;
+        const found = walk(child, depth + 1);
+        if (found) return found;
+      }
+      return null;
+    }
+    return walk(metadata);
+  }
 
-    RegisterGMMenuVideoOption();
-
-    GM_addStyle(`
-        .ytcl-handled { position: relative; display: inline-block; }
-        .ytcl-channel-link { 
-            position: absolute;
-            inset: 0;
-            display: block;
-            width: 100%;
-            height: 100%;
-            background: rgba(255,255,255,0.333);
-            z-index: 10;
-            text-decoration: none;
-            pointer-events: auto;
+  function ingest(data) {
+    if (!data || typeof data !== 'object') return;
+    const seen = new WeakSet();
+    let added = 0;
+    function walk(node, depth = 0) {
+      if (!node || typeof node !== 'object' || depth > 65 || seen.has(node)) return;
+      seen.add(node);
+      if (node.lockupViewModel?.contentId) {
+        const card = node.lockupViewModel;
+        const url = channelFromLockup(card);
+        if (url) { remember(card.contentId, url); added++; }
+      }
+      for (const [key, value] of Object.entries(node)) {
+        if (key === 'videoRenderer' || key === 'compactVideoRenderer') {
+          const id = value?.videoId;
+          const runs = value?.shortBylineText?.runs || value?.longBylineText?.runs;
+          const url = runs?.[0]?.navigationEndpoint?.commandMetadata?.webCommandMetadata?.url;
+          if (id && validChannelUrl(url)) { remember(id, url); added++; }
         }
-        .ytcl-handled:has(.ytcl-channel-link:hover) {
-            text-decoration: underline;
-        }
-    `);
-
-    setInterval(HandleAllUnhandledVideos, 250);
-
-
-
-
-    function RegisterGMMenuVideoOption() {
-        console.log("RegisterGMMenuVideoOption");
-        GM_registerMenuCommand(`TEMP`, () => {
-            HandleAllUnhandledVideos();
-        }, { id: "temp" });
+        if (value && typeof value === 'object') walk(value, depth + 1);
+      }
     }
+    walk(data);
+    if (added) { log('Mapped channel links:', added); scheduleScan(); }
+  }
 
-    function HandleAllUnhandledVideos() {
-        //console.log('HandleAllUnhandledVideos');
-        document.querySelectorAll('#items.ytd-watch-next-secondary-results-renderer #contents > yt-lockup-view-model.ytd-item-section-renderer .ytContentMetadataViewModelHost > .ytContentMetadataViewModelMetadataRow > span:only-of-type:not(.ytcl-handled)')
-            .forEach(videoChannelSpan => {
-                const a = document.createElement('a');
-                a.className = 'ytcl-channel-link';
-                a.href = '#';
+  // The page's own fetch responses contain /youtubei/v1/next and continuation data.
+  // Request page context (@sandbox raw) so wrapping fetch is effective.
+  const nativeFetch = window.fetch;
+  window.fetch = function (...args) {
+    const promise = nativeFetch.apply(this, args);
+    try {
+      const input = args[0];
+      const url = typeof input === 'string' ? input : input?.url;
+      if (url && /\/youtubei\/v1\/(?:next|browse)(?:[?#]|$)/.test(url)) {
+        promise.then(response => {
+          if (response.ok) response.clone().json().then(ingest).catch(() => {});
+        }).catch(() => {});
+      }
+    } catch (error) { log('fetch wrapper:', error); }
+    return promise;
+  };
 
-                const onMouseEnter = () => {
-                    console.log("MouseEnter: Resolving channelUrl...");
-                    const videoId = Array.from(videoChannelSpan?.closest(".ytLockupViewModelHost")?.classList ?? [])
-                        .find(c => c.startsWith('content-id-'))?.split('content-id-')?.[1]?.trim();
-                    console.log("videoId: " + videoId);
-                    const channelUrl = GetChannelUrlFromVideoId(videoId);
-                    if (channelUrl) {
-                        a.href = channelUrl;
-                        a.removeEventListener('mouseenter', onMouseEnter); // remove handler once resolved
-                    }
-                };
+  // Some YouTube builds use XHR instead of fetch.
+  const xhrOpen = XMLHttpRequest.prototype.open;
+  const xhrSend = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+    this.__ytclRelevant = typeof url === 'string' && /\/youtubei\/v1\/(?:next|browse)(?:[?#]|$)/.test(url);
+    return xhrOpen.call(this, method, url, ...rest);
+  };
+  XMLHttpRequest.prototype.send = function (...args) {
+    if (this.__ytclRelevant) this.addEventListener('load', () => {
+      try {
+        if (this.responseType === 'json') ingest(this.response);
+        else if (!this.responseType || this.responseType === 'text') ingest(JSON.parse(this.responseText));
+      } catch { /* Non-JSON response. */ }
+    }, { once: true });
+    return xhrSend.apply(this, args);
+  };
 
-                a.addEventListener('mouseenter', onMouseEnter);
+  function videoIdFor(card) {
+    const classId = [...(card.querySelector('.ytLockupViewModelHost')?.classList || [])]
+      .find(c => c.startsWith('content-id-'))?.slice('content-id-'.length);
+    if (/^[\w-]{11}$/.test(classId || '')) return classId;
+    const link = card.querySelector('a.ytLockupViewModelContentImage[href], a.ytLockupMetadataViewModelTitle[href], a#thumbnail[href], a[href*="/watch?v="]');
+    try {
+      const url = new URL(link?.getAttribute('href') || '', location.origin);
+      const id = url.searchParams.get('v') || (url.pathname.startsWith('/shorts/') ? url.pathname.split('/')[2] : null);
+      return /^[\w-]{11}$/.test(id || '') ? id : null;
+    } catch { return null; }
+  }
 
-                a.addEventListener('click', (e) => {
-                    e.stopPropagation();
-                    const isDefault = !a.href || a.getAttribute('href').endsWith("#");
-                    if (isDefault) {
-                        e.preventDefault();
-                        alert('Error: failed to get channel url');
-                        return 0;
-                    }
-                });
-
-                videoChannelSpan.appendChild(a);
-                videoChannelSpan.classList.add('ytcl-handled');
-            });
+  function channelTextFor(card) {
+    // Existing native links should be left alone.
+    const rows = card.querySelectorAll(CHANNEL_TEXT_SELECTOR);
+    for (const el of rows) {
+      if (el.closest('a')) continue;
+      if (el.querySelector('a')) continue;
+      if (!el.textContent?.trim()) continue;
+      if (el.matches('.ytContentMetadataViewModelMetadataRow > span, .yt-content-metadata-view-model__metadata-row > span')) {
+        // In current lockups the first metadata row is the creator row.
+        const row = el.parentElement;
+        if (row?.parentElement?.querySelector('.ytContentMetadataViewModelMetadataRow, .yt-content-metadata-view-model__metadata-row') !== row) continue;
+      }
+      return el;
     }
+    return null;
+  }
 
-
-    /**
-     * This appears to only work (as the name ytInitialData implies I suppose) if the page on which this is done was the initially loaded page.
-     * Though it does work for all dynamically loaded related videos too (infinite scroll), but not if any soft navigation between pages happens...
-     */
-    function GetChannelUrlFromVideoId(videoId) {
-        const relatedVideosData = unsafeWindow
-            ?.ytInitialData
-            ?.contents
-            ?.twoColumnWatchNextResults
-            ?.secondaryResults
-            ?.secondaryResults
-            ?.results
-            ?.[0]
-            ?.itemSectionRenderer
-            ?.contents;
-        if (relatedVideosData)
-            console.log("got relatedVideosData");
-        const videoMetadata = relatedVideosData?.find(o => o?.lockupViewModel?.contentId === videoId);
-        if (videoMetadata)
-            console.log("got videoMetadata");
-        return videoMetadata
-            ?.lockupViewModel
-            ?.metadata
-            ?.lockupMetadataViewModel
-            ?.image
-            ?.decoratedAvatarViewModel
-            ?.rendererContext
-            ?.commandContext
-            ?.onTap
-            ?.innertubeCommand
-            ?.commandMetadata
-            ?.webCommandMetadata
-            ?.url;
+  function applyLink(card) {
+    const id = videoIdFor(card);
+    if (!id) return;
+    const existing = card.querySelector('.ytcl-channel-link');
+    const target = existing?.parentElement || channelTextFor(card);
+    if (!target) return;
+    const url = channelByVideo.get(id) || validChannelUrl(card.querySelector('a[href^="/@"], a[href^="/channel/"]')?.getAttribute('href'));
+    if (!url) return;
+    const destination = videosMode ? url.split('?')[0].replace(/\/$/, '') + '/videos' : url;
+    if (target.dataset.ytclHref === destination) return;
+    let anchor = target.querySelector(':scope > a.ytcl-channel-link');
+    if (!anchor) {
+      anchor = document.createElement('a');
+      anchor.className = 'ytcl-channel-link';
+      // Preserve YouTube's text nodes and styling by moving the existing content.
+      while (target.firstChild) anchor.appendChild(target.firstChild);
+      target.appendChild(anchor);
     }
+    anchor.href = destination;
+    if (!anchor.dataset.ytclClickBound) {
+      anchor.dataset.ytclClickBound = '1';
+      anchor.addEventListener('click', e => e.stopPropagation());
+    }
+    target.dataset.ytclHref = destination;
+  }
+
+  // Fallback: YouTube's public oEmbed metadata exposes author_url for public videos.
+  // Only request it on hover/focus, never for every recommendation.
+  async function resolveOembed(id) {
+    if (channelByVideo.has(id) || failedOembed.has(id)) return;
+    if (pendingOembed.has(id)) return pendingOembed.get(id);
+    const job = (async () => {
+      try {
+        const url = '/oembed?url=' + encodeURIComponent('https://www.youtube.com/watch?v=' + id) + '&format=json';
+        const response = await nativeFetch.call(window, url, { credentials: 'same-origin' });
+        if (!response.ok) throw new Error('oEmbed HTTP ' + response.status);
+        const data = await response.json();
+        if (!validChannelUrl(data.author_url)) throw new Error('Missing author_url');
+        remember(id, data.author_url);
+        scheduleScan();
+      } catch (error) { failedOembed.add(id); log('oEmbed unavailable for', id, error); }
+      finally { pendingOembed.delete(id); }
+    })();
+    pendingOembed.set(id, job);
+    return job;
+  }
+
+  function scan() {
+    scanScheduled = false;
+    if (location.pathname !== '/watch') return;
+    document.querySelectorAll(CARD_SELECTOR).forEach(applyLink);
+  }
+  function scheduleScan() {
+    if (scanScheduled) return;
+    scanScheduled = true;
+    requestAnimationFrame(scan);
+  }
+  function refreshInitialData() {
+    ingest(window.ytInitialData);
+    scheduleScan();
+  }
+  let modeMenuId;
+  function RegisterGMMenuVideoOption() {
+    if (modeMenuId != null && typeof GM_unregisterMenuCommand === 'function') GM_unregisterMenuCommand(modeMenuId);
+    if (typeof GM_registerMenuCommand !== 'function') return;
+    modeMenuId = GM_registerMenuCommand('Toggle channel tab to open (current: ' +
+      (videosMode ? 'Videos' : 'Channel') + ')', () => {
+      videosMode = !videosMode;
+      GM_setValue(MODE_KEY, videosMode ? 'videos' : 'channel');
+      // Update existing links immediately, without requiring a reload.
+      document.querySelectorAll('.ytcl-channel-link').forEach(link => {
+        const card = link.closest('yt-lockup-view-model, ytd-compact-video-renderer');
+        if (card) applyLink(card);
+      });
+      RegisterGMMenuVideoOption();
+      console.info('[YT channel links] Destination:', videosMode ? 'Videos' : 'Channel');
+    }, { id: 'ytcl-mode-toggle' });
+  }
+
+  RegisterGMMenuVideoOption();
+
+  function start() {
+    if (observer) return;
+    const style = document.createElement('style');
+    style.textContent = '.ytcl-channel-link{color:inherit;text-decoration:none;cursor:pointer}.ytcl-channel-link:hover{text-decoration:underline}';
+    document.head.appendChild(style);
+    observer = new MutationObserver(scheduleScan);
+    observer.observe(document.documentElement, { childList: true, subtree: true });
+    document.addEventListener('yt-navigate-finish', () => { refreshInitialData(); setTimeout(refreshInitialData, 400); });
+    document.addEventListener('yt-page-data-updated', refreshInitialData);
+    document.addEventListener('pointerover', event => {
+      const card = event.target.closest?.(CARD_SELECTOR);
+      if (!card) return;
+      const target = channelTextFor(card);
+      if (!target || !(target === event.target || target.contains(event.target))) return;
+      const id = videoIdFor(card);
+      if (id && !channelByVideo.has(id)) void resolveOembed(id);
+    }, true);
+    document.addEventListener('focusin', event => {
+      const card = event.target.closest?.(CARD_SELECTOR);
+      if (!card) return;
+      const id = videoIdFor(card);
+      if (id && !channelByVideo.has(id)) void resolveOembed(id);
+    }, true);
+    refreshInitialData();
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
+  else start();
 })();
