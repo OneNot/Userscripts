@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         IsThereAnyDeal game-specific links on EpicGames Store
 // @namespace    1N07
-// @version      0.9.6
+// @version      0.9.7
 // @description  Puts a game-specific IsThereAnyDeal link to the game pages on Epic Games Store
 // @author       1N07
 // @license      Unlicense
@@ -46,7 +46,7 @@
 		) {
 			let place;
 			const insertInterval = setInterval(() => {
-				place = document.querySelectorAll('button[data-testid="purchase-cta-button"]')[0]?.parentNode.parentNode;
+				place = document.querySelectorAll('button[class*="_sidebarBuyButton"]')[0]?.parentNode;
 				if (place) {
 					clearInterval(insertInterval);
 					addGlobalStyle(`
@@ -64,16 +64,16 @@
 	function InsertAndMakeSureButtonStays() {
 		const ButtonStayInterval = setInterval(() => {
 			if (!document.getElementById("ITADButt")) {
-				const buyButtonDiv = document.querySelectorAll('button[data-testid="purchase-cta-button"]')[0]?.parentNode;
+				const buyButtonDiv = document.querySelectorAll('button[class*="_sidebarBuyButton"]')[0];
 				if (buyButtonDiv) {
 					buyButtonDiv.style.flexGrow = "1";
 					const place = buyButtonDiv.parentNode;
 					if (place) {
 						const newElem = CreateHTMLFrag(
-							`<button id="ITADButt" class="eds_14hl3lj9 eds_14hl3ljb eds_14hl3ljh eds_1ypbntdc eds_14hl3lja eds_14hl3lj2" title="Is there any deal?" style="background-color: #343437; color: white;"><span class="css-hahhpe-PurchaseCTA__ctaText"><img width="24" height="24" src="${GM_getResourceURL("itadIcon")}" alt="ITAD"/></span></button>`,
+							`<button id="ITADButt" class="eds_370_3ezmi30 eds_370_3ezmi32 eds_370_g1avra2 eds_370_g1avra0 eds_370_19s876i0 eds_370_g1avra9 eds_370_3ezmi38 eds_370_3ezmi3c eds_370_1uj6frh0 eds_370_9iy5nd0" title="Is there any deal?" style="background-color: #343437; color: white;"><span class="css-hahhpe-PurchaseCTA__ctaText"><img width="20" height="20" src="${GM_getResourceURL("itadIcon")}" alt="ITAD"/></span></button>`,
 						);
 						newElem.style.flexGrow = "0";
-						place.insertBefore(newElem, place.firstChild);
+						place.insertBefore(newElem, place.lastChild);
 						document.getElementById("ITADButt").onclick = GoToITAD;
 					}
 				}
@@ -82,7 +82,7 @@
 	}
 
 	function GoToITAD() {
-		let name = document.querySelector(`h1 > [data-testid="pdp-title"]`).textContent;
+		let name = document.querySelector(`header > h1[class*='_title']`).textContent;
 		if (name === null || name.length === 0)
 			alert("ITAD on EG: Could not find game title");
 
@@ -105,7 +105,7 @@
 					console.log(response.finalUrl);
 					link = response.finalUrl.split("google.com/url?q=")[1];
 					if (link) window.open(link, "_blank");
-					else alert("Could not find game page");
+					else alert("Could not find game page or failed to open page.\n"+link);
 
 					document.documentElement.classList.remove("ITADLoading");
 				},
