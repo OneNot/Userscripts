@@ -1,16 +1,13 @@
 <h1>Youtube - Fix channel links in sidebar recommendations</h1>
-<b>Fixes the channel links for the "Up next" and recommendated videos below it on youtube.</b>
-
-<h2>Script broken currently. Haven't tested all major browsers properly, but probably doesn't work on any of them properly. Will fix at some point when I feel like it. I'm making this unlisted until then, so that new people don't try to install this.</h2>
-</ul>
+<h2>Fixes the channel links for the "Up next" and recommendated videos below it on youtube.</h2>
 <hr>
 <br>
 <img src="https://i.imgur.com/twQKqH2.png">
 
 <i>For whatever reason, youtube decided that you should no longer be able to click on a channel's name in the recommended videos (the sidebar on video pages) to go to that channel.
-This script fixes that.</i>
+This script fixes that.
 
-<b>The channel will open to the /videos section by default.</b> This can now be changed. Just find the option in the Tampermonkey menu and click it.
+You can change the channel tab opened by default when navigating to a channel from these links by clicking the toggle option in the Tampermonkey extension drop-down menu. (Home OR Videos)</i>
 
 <img src="https://i.imgur.com/bgYJEoG.png">
 
